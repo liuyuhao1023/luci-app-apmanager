@@ -1,0 +1,13 @@
+{
+  "admin/network/apmanager": {
+    "title": "AP 管理",
+    "order": 65,
+    "action": {
+      "type": "view",
+      "path": "apmanager/dashboard-v6"
+    },
+    "depends": {
+      "acl": [ "luci-app-apmanager" ]
+    }
+  }
+}

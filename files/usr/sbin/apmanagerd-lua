@@ -1,0 +1,236 @@
+#!/usr/bin/lua
+local nixio = require "nixio"
+local jsonc = require "luci.jsonc"
+local DHCP_MAGIC = string.char(0x63, 0x82, 0x53, 0x63)
+
+local cfg = { interface = "br-lan", port = 9090, state = "/tmp/apmanager/state.json",
+	inventory = "/etc/apmanager/inventory.json", offline_timeout = 15, mode = "passive", server_ip = "10.10.0.1" }
+local i = 1
+while i <= #arg do
+	local key, value = arg[i], arg[i + 1]
+	if key == "--foreground" then i = i + 1
+	elseif key == "--interface" and value then cfg.interface = value; i = i + 2
+	elseif key == "--port" and value then cfg.port = assert(tonumber(value)); i = i + 2
+	elseif key == "--state" and value then cfg.state = value; i = i + 2
+	elseif key == "--inventory" and value then cfg.inventory = value; i = i + 2
+	elseif key == "--offline-timeout" and value then cfg.offline_timeout = assert(tonumber(value)); i = i + 2
+	elseif key == "--mode" and value then cfg.mode = value; i = i + 2
+	elseif key == "--server-ip" and value then cfg.server_ip = value; i = i + 2
+	else error("unknown or incomplete argument: " .. tostring(key)) end
+end
+if cfg.mode ~= "passive" and cfg.mode ~= "active" then error("mode must be passive or active") end
+if cfg.port < 1 or cfg.port > 65535 or cfg.offline_timeout < 1 then error("invalid numeric configuration") end
+if not cfg.interface:match("^[%w_.-]+$") then error("invalid interface") end
+
+local function u32(s, p)
+	local a, b, c, d = s:byte(p, p + 3)
+	return d and ((a * 256 + b) * 256 + c) * 256 + d or nil
+end
+local function mac_text(s, p)
+	local b = {s:byte(p, p + 5)}
+	return #b == 6 and string.format("%02X:%02X:%02X:%02X:%02X:%02X", unpack(b)) or nil
+end
+local function ip_text(s, p)
+	local b = {s:byte(p, p + 3)}
+	return #b == 4 and table.concat(b, ".") or ""
+end
+local function printable(s)
+	local out = {}
+	for p = 1, #s do
+		local b = s:byte(p)
+		out[p] = b >= 32 and b <= 126 and string.char(b) or "?"
+	end
+	return table.concat(out)
+end
+local function ip_bytes(ip)
+	local out = {}
+	for part in ip:gmatch("%d+") do
+		local n = tonumber(part); if not n or n > 255 then return nil end
+		out[#out + 1] = string.char(n)
+	end
+	return #out == 4 and table.concat(out) or nil
+end
+local function dhcp_option(code, value) return string.char(code, #value) .. value end
+local function build_reply(request, assigned_ip, message_type)
+	local offered, server = ip_bytes(assigned_ip), ip_bytes(cfg.server_ip)
+	if not offered or not server then return nil end
+	local fixed = {}; for n = 1, 236 do fixed[n] = "\0" end
+	fixed[1], fixed[2], fixed[3] = "\2", "\1", "\6"
+	for n = 5, 8 do fixed[n] = request:sub(n, n) end
+	for n = 11, 12 do fixed[n] = request:sub(n, n) end
+	for n = 1, 4 do fixed[16 + n] = offered:sub(n, n); fixed[20 + n] = server:sub(n, n) end
+	for n = 29, 34 do fixed[n] = request:sub(n, n) end
+	return table.concat(fixed) .. DHCP_MAGIC
+		.. dhcp_option(53, string.char(message_type)) .. dhcp_option(54, server)
+		.. dhcp_option(51, "\0\0\1\44") .. dhcp_option(1, ip_bytes("255.255.255.0"))
+		.. dhcp_option(3, server) .. dhcp_option(6, server) .. dhcp_option(43, server) .. "\255"
+end
+
+local function parse_discovery(data)
+	if #data < 240 or data:byte(1) ~= 1 or data:byte(2) ~= 1 or (data:byte(3) or 0) < 6 then return nil end
+	if u32(data, 237) ~= 0x63825363 then return nil end
+	local ap = { mac = mac_text(data, 29), model = "", requested_ip = "", client = "", dhcp_type = 0 }
+	local pos = 241
+	while pos <= #data do
+		local code = data:byte(pos); pos = pos + 1
+		if code == 255 then break end
+		if code ~= 0 then
+			local len = data:byte(pos)
+			if not len or pos + len > #data then return nil end
+			pos = pos + 1
+			if code == 12 then ap.model = printable(data:sub(pos, pos + len - 1))
+			elseif code == 50 and len == 4 then ap.requested_ip = ip_text(data, pos)
+			elseif code == 53 and len == 1 then ap.dhcp_type = data:byte(pos)
+			elseif code == 60 then ap.client = printable(data:sub(pos, pos + len - 1)) end
+			pos = pos + len
+		end
+	end
+	if ap.dhcp_type == 1 then ap.protocol_state = "discover"
+	elseif ap.dhcp_type == 3 then ap.protocol_state = "request"
+	else return nil end
+	return ap.mac and ap or nil
+end
+
+local devices = {}
+local client_state = "/tmp/apmanager/clients.json"
+local traffic_state = "/tmp/apmanager/traffic.json"
+local function ensure_parent(path)
+	local parent = path:match("^(.*)/[^/]+$")
+	if parent then nixio.fs.mkdir(parent, "0755") end
+end
+local function load_inventory()
+	local fp = io.open(cfg.inventory, "r")
+	if not fp then return end
+	local saved = jsonc.parse(fp:read("*a")); fp:close()
+	for _, ap in ipairs(saved and saved.devices or {}) do
+		ap.last_seen = 0; ap.discoveries = 0; ap.status = "offline"; ap.protocol_state = "saved"
+		devices[ap.mac] = ap
+	end
+end
+local function write_inventory()
+	ensure_parent(cfg.inventory)
+	local list = {}
+	for _, ap in pairs(devices) do
+		list[#list + 1] = { mac = ap.mac, model = ap.model, client = ap.client,
+			original_requested_ip = ap.original_requested_ip, assigned_ip = ap.assigned_ip or "",
+			first_seen = ap.first_seen }
+	end
+	table.sort(list, function(a, b) return a.mac < b.mac end)
+	local tmp = cfg.inventory .. ".tmp." .. tostring(nixio.getpid())
+	local fp = assert(io.open(tmp, "w")); fp:write(jsonc.stringify({version = 1, devices = list}), "\n"); fp:close()
+	assert(os.rename(tmp, cfg.inventory))
+end
+local function write_state()
+	local now, list, online, total_clients = os.time(), {}, 0, 0
+	local client_by_mac, clients_updated_at = {}, 0
+	local traffic_by_mac, total_up_bps, total_down_bps = {}, 0, 0
+	local tfp = io.open(traffic_state, "r")
+	if tfp then
+		local traffic = jsonc.parse(tfp:read("*a")); tfp:close()
+		total_up_bps, total_down_bps = traffic and traffic.total_up_bps or 0, traffic and traffic.total_down_bps or 0
+		for _, stats in ipairs(traffic and traffic.clients or {}) do traffic_by_mac[stats.mac] = stats end
+	end
+	local cfp = io.open(client_state, "r")
+	if cfp then
+		local snapshot = jsonc.parse(cfp:read("*a")); cfp:close()
+		clients_updated_at = snapshot and snapshot.updated_at or 0
+		for _, stats in ipairs(snapshot and snapshot.devices or {}) do
+			if stats.mac then client_by_mac[stats.mac] = stats end
+		end
+	end
+	for _, ap in pairs(devices) do
+		ap.status = now - ap.last_seen <= cfg.offline_timeout and "online" or "offline"
+		if ap.status == "online" then online = online + 1 end
+		local stats = client_by_mac[ap.mac]
+		ap.client_count = stats and stats.count or 0
+		ap.clients = stats and stats.clients or {}
+		for _, client in ipairs(ap.clients) do
+			local traffic = traffic_by_mac[client.mac]
+			client.up_bps = traffic and traffic.up_bps or 0
+			client.down_bps = traffic and traffic.down_bps or 0
+		end
+		ap.clients_updated_at = stats and stats.updated_at or 0
+		total_clients = total_clients + ap.client_count
+		list[#list + 1] = ap
+	end
+	table.sort(list, function(a, b) return a.mac < b.mac end)
+	local state = { service = "running", mode = cfg.mode, interface = cfg.interface, port = cfg.port,
+		updated_at = now, clients_updated_at = clients_updated_at, total_clients = total_clients,
+		total_up_bps = total_up_bps, total_down_bps = total_down_bps,
+		total = #list, online = online, offline = #list - online, devices = list }
+	ensure_parent(cfg.state)
+	local tmp = cfg.state .. ".tmp." .. tostring(nixio.getpid())
+	local fp = assert(io.open(tmp, "w")); fp:write(jsonc.stringify(state), "\n"); fp:flush(); fp:close()
+	assert(os.rename(tmp, cfg.state))
+end
+
+local sock = assert(nixio.socket("inet", "dgram"))
+assert(sock:setopt("socket", "reuseaddr", 1))
+assert(sock:setopt("socket", "broadcast", 1))
+if cfg.interface ~= "" then assert(sock:setopt("socket", "bindtodevice", cfg.interface)) end
+assert(sock:bind("0.0.0.0", cfg.port))
+local trap_sock = assert(nixio.socket("inet", "dgram"))
+assert(trap_sock:setopt("socket", "reuseaddr", 1))
+if cfg.interface ~= "" then assert(trap_sock:setopt("socket", "bindtodevice", cfg.interface)) end
+assert(trap_sock:bind("0.0.0.0", 162))
+local poll_in = nixio.poll_flags("in", "err", "hup")
+local pollfds = {{fd = sock, events = poll_in, kind = "discovery"}, {fd = trap_sock, events = poll_in, kind = "trap"}}
+io.stderr:write(string.format("apmanager %s controller on %s UDP %d; SNMP traps UDP 162\n", cfg.mode, cfg.interface, cfg.port))
+load_inventory()
+write_state()
+while true do
+	nixio.poll(pollfds, 1000)
+	for _, pfd in ipairs(pollfds) do
+		if pfd.revents and pfd.revents > 0 and pfd.kind == "discovery" then
+			local data = sock:recv(2048)
+			local incoming = data and parse_discovery(data)
+		if incoming then
+			local old, now = devices[incoming.mac], os.time()
+			local inventory_changed = not old
+			local message_type = incoming.dhcp_type
+			incoming.first_seen = old and old.first_seen or now
+			incoming.last_seen = now
+			incoming.discoveries = (old and old.discoveries or 0) + 1
+			incoming.original_requested_ip = old and old.original_requested_ip or incoming.requested_ip
+			incoming.assigned_ip = old and old.assigned_ip or ""
+			incoming.dhcp_type = nil
+			devices[incoming.mac] = incoming
+			if inventory_changed then write_inventory() end
+			local prefix = cfg.server_ip:match("^(%d+%.%d+%.)")
+			if cfg.mode == "active" and incoming.assigned_ip ~= "" and prefix and incoming.assigned_ip:sub(1, #prefix) == prefix then
+				local neighbor_cmd = string.format("/sbin/ip neigh replace %s lladdr %s nud permanent dev %s",
+					incoming.assigned_ip, incoming.mac, cfg.interface)
+				if os.execute(neighbor_cmd) == 0 then
+					local reply_type = message_type == 1 and 2 or 5
+					local reply = build_reply(data, incoming.assigned_ip, reply_type)
+					local sent = reply and sock:sendto(reply, incoming.assigned_ip, 9091)
+					if reply and sent == #reply then
+						incoming.protocol_state = reply_type == 2 and "offer-sent" or "ack-sent"
+						incoming.last_reply = now
+					end
+				end
+			end
+		end
+		elseif pfd.revents and pfd.revents > 0 and pfd.kind == "trap" then
+			local data, host = trap_sock:recvfrom(2048)
+			if data and host then
+				local encoded_mac = data:match("(%x%x_%x%x_%x%x_%x%x_%x%x_%x%x)")
+				local mac = encoded_mac and encoded_mac:gsub("_", ":"):upper() or nil
+				local ap = mac and devices[mac] or nil
+				if not ap then
+					for _, candidate in pairs(devices) do
+						if candidate.assigned_ip == host then ap = candidate; break end
+					end
+				end
+				if ap then
+					local changed = (not ap.assigned_ip or ap.assigned_ip == "")
+					if changed then ap.assigned_ip = host end
+					ap.requested_ip = host; ap.last_seen = os.time()
+					ap.protocol_state = "heartbeat"; ap.discoveries = ap.discoveries or 0
+					if changed then write_inventory() end
+				end
+			end
+		end
+	end
+	write_state()
+end

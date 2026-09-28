@@ -1,0 +1,16 @@
+{
+  "luci-app-apmanager": {
+    "description": "查看和控制 AP 管理服务",
+    "read": {
+      "ubus": {
+        "apmanager": [ "status" ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "apmanager": [ "set_mode" ]
+      },
+      "uci": [ "apmanager" ]
+    }
+  }
+}

@@ -1,0 +1,65 @@
+#!/usr/bin/lua
+local nixio = require "nixio"
+local jsonc = require "luci.jsonc"
+local clients_file = "/tmp/apmanager/clients.json"
+local output = "/tmp/apmanager/traffic.json"
+local interval = 3
+local tracked, previous = {}, {}
+
+local function capture(command)
+	local fp = io.popen(command .. " 2>/dev/null", "r")
+	if not fp then return "" end
+	local value = fp:read("*a"); fp:close(); return value
+end
+local function read_json(path)
+	local fp = io.open(path, "r"); if not fp then return nil end
+	local value = jsonc.parse(fp:read("*a")); fp:close(); return value
+end
+local function key(mac) return mac:lower():gsub(":", "") end
+local function valid_mac(mac) return type(mac) == "string" and mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") end
+local function write_json(value)
+	local tmp = output .. ".tmp." .. nixio.getpid()
+	local fp = assert(io.open(tmp, "w")); fp:write(jsonc.stringify(value), "\n"); fp:close(); assert(os.rename(tmp, output))
+end
+
+os.execute("nft delete table bridge apmanager_meter >/dev/null 2>&1")
+assert(os.execute("nft add table bridge apmanager_meter") == 0)
+assert(os.execute("nft 'add chain bridge apmanager_meter ingress { type filter hook prerouting priority -200; policy accept; }'") == 0)
+assert(os.execute("nft 'add chain bridge apmanager_meter egress { type filter hook output priority -200; policy accept; }'") == 0)
+
+while true do
+	local snapshot = read_json(clients_file)
+	for _, ap in ipairs(snapshot and snapshot.devices or {}) do
+		for _, client in ipairs(ap.clients or {}) do
+			local mac = client.mac and client.mac:lower() or ""
+			if valid_mac(mac) and not tracked[mac] then
+				local id = key(mac)
+				os.execute("nft add rule bridge apmanager_meter ingress ether saddr " .. mac .. " counter comment up_" .. id)
+				os.execute("nft add rule bridge apmanager_meter egress ether daddr " .. mac .. " counter comment down_" .. id)
+				tracked[mac] = true
+			end
+		end
+	end
+	local now, counters = os.time(), {}
+	local rules = capture("nft list table bridge apmanager_meter")
+	for bytes, direction, id in rules:gmatch("counter packets %d+ bytes (%d+) comment \"(up)_([0-9a-f]+)\"") do
+		counters[id] = counters[id] or {}; counters[id][direction] = tonumber(bytes)
+	end
+	for bytes, direction, id in rules:gmatch("counter packets %d+ bytes (%d+) comment \"(down)_([0-9a-f]+)\"") do
+		counters[id] = counters[id] or {}; counters[id][direction] = tonumber(bytes)
+	end
+	local result = { updated_at = now, clients = {}, total_up_bps = 0, total_down_bps = 0 }
+	for mac in pairs(tracked) do
+		local id, current = key(mac), counters[key(mac)] or {}
+		local old = previous[id]
+		local elapsed = old and math.max(1, now - old.time) or interval
+		local up = old and math.max(0, (current.up or 0) - (old.up or 0)) / elapsed or 0
+		local down = old and math.max(0, (current.down or 0) - (old.down or 0)) / elapsed or 0
+		result.clients[#result.clients + 1] = { mac = mac:upper(), up_bps = math.floor(up), down_bps = math.floor(down) }
+		result.total_up_bps = result.total_up_bps + math.floor(up)
+		result.total_down_bps = result.total_down_bps + math.floor(down)
+		previous[id] = { up = current.up or 0, down = current.down or 0, time = now }
+	end
+	write_json(result)
+	nixio.nanosleep(interval)
+end

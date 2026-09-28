@@ -1,0 +1,87 @@
+#!/usr/bin/lua
+local nixio = require "nixio"
+local jsonc = require "luci.jsonc"
+
+local inventory = "/etc/apmanager/inventory.json"
+local credentials = "/etc/apmanager/credentials.json"
+local output = "/tmp/apmanager/clients.json"
+local state_file = "/tmp/apmanager/state.json"
+local interval = 15
+
+local function read_json(path)
+	local fp = io.open(path, "r")
+	if not fp then return nil end
+	local value = jsonc.parse(fp:read("*a")); fp:close()
+	return value
+end
+
+local function shell_quote(value)
+	return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+end
+
+local function fetch(command)
+	local fp = io.popen(command, "r")
+	if not fp then return nil end
+	local body = fp:read("*a"); fp:close()
+	return body
+end
+
+local function xml_value(xml, name)
+	return xml and xml:match("<" .. name .. ">(.-)</" .. name .. ">") or nil
+end
+
+local function poll_ap(ip, username, password)
+	if not ip:match("^%d+%.%d+%.%d+%.%d+$") then return nil end
+	local login_xml = "<LOGIN><USER_NAME>" .. username .. "</USER_NAME><PASSWD>" .. password .. "</PASSWD></LOGIN>"
+	local base = "http://" .. ip .. "/cgi-bin/cgi.cgi?/app/route/"
+	local login = fetch("wget -q -T 3 -O - --header='Content-Type: text/xml' --post-data=" ..
+		shell_quote(login_xml) .. " " .. shell_quote(base .. "login") .. " 2>/dev/null")
+	local token = xml_value(login, "MESSAGE")
+	if not token or not token:match("^[%w]+$") then return nil end
+	local xml = fetch("wget -q -T 3 -O - --header=" .. shell_quote("Cookie: stork=" .. token) ..
+		" " .. shell_quote(base .. "wireless/associate") .. " 2>/dev/null")
+	if not xml or not xml:find("<WIRELESS>", 1, true) then return nil end
+	local clients = {}
+	for block in xml:gmatch("<CLIENT>(.-)</CLIENT>") do
+		clients[#clients + 1] = {
+			mac = xml_value(block, "MAC") or "",
+			ip = xml_value(block, "IP") or "",
+			ssid = xml_value(block, "SSID") or "",
+			signal = xml_value(block, "SIGNAL") or "",
+			noise = xml_value(block, "NOISE") or "",
+			rx_rate = xml_value(block, "RX_RATE") or "",
+			tx_rate = xml_value(block, "TX_RATE") or "",
+			ass_time = tonumber(xml_value(block, "ASS_TIME")) or 0
+		}
+	end
+	return { count = tonumber(xml_value(xml, "CLIENTS_NUM")) or #clients, clients = clients }
+end
+
+local function write_snapshot(snapshot)
+	local tmp = output .. ".tmp." .. tostring(nixio.getpid())
+	local fp = assert(io.open(tmp, "w")); fp:write(jsonc.stringify(snapshot), "\n"); fp:close()
+	assert(os.rename(tmp, output))
+end
+
+while true do
+	local inv, auth, live = read_json(inventory), read_json(credentials), read_json(state_file)
+	local online = {}
+	for _, ap in ipairs(live and live.devices or {}) do
+		if ap.status == "online" then online[ap.mac] = true end
+	end
+	local snapshot = { updated_at = os.time(), devices = {} }
+	if inv and auth and type(auth.username) == "string" and type(auth.password) == "string"
+		and not auth.username:find("[<>&]") and not auth.password:find("[<>&]") then
+		for _, ap in ipairs(inv.devices or {}) do
+			if online[ap.mac] and ap.assigned_ip and ap.assigned_ip ~= "" then
+				local stats = poll_ap(ap.assigned_ip, auth.username, auth.password)
+				if stats then
+					stats.mac, stats.ip, stats.updated_at = ap.mac, ap.assigned_ip, os.time()
+					snapshot.devices[#snapshot.devices + 1] = stats
+				end
+			end
+		end
+	end
+	write_snapshot(snapshot)
+	nixio.nanosleep(interval)
+end

@@ -1,0 +1,38 @@
+#!/bin/sh
+
+STATE=/tmp/apmanager/state.json
+
+case "$1" in
+list)
+	printf '%s\n' '{"status":{},"set_mode":{"mode":"string"}}'
+	;;
+call)
+	case "$2" in
+	status)
+		if [ -r "$STATE" ]; then
+			cat "$STATE"
+		else
+			printf '%s\n' '{"service":"stopped","mode":"passive","total":0,"online":0,"offline":0,"devices":[]}'
+		fi
+		;;
+	set_mode)
+		input=$(cat)
+		mode=$(jsonfilter -s "$input" -e '@.mode' 2>/dev/null || true)
+		case "$mode" in
+		passive|active) ;;
+		*) printf '%s\n' '{"ok":false,"error":"invalid mode"}'; exit 0 ;;
+		esac
+		uci -q set "apmanager.main.mode=$mode" || exit 1
+		uci -q commit apmanager || exit 1
+		/etc/init.d/apmanager restart || exit 1
+		printf '{"ok":true,"mode":"%s"}\n' "$mode"
+		;;
+	*)
+		exit 1
+		;;
+	esac
+	;;
+*)
+	exit 1
+	;;
+esac

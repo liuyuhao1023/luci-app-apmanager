@@ -1,0 +1,14 @@
+{"version":1,"devices":[
+{"mac":"18:40:A4:AE:F8:F7","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.253","first_seen":1790522227},
+{"mac":"18:40:A4:AE:F8:FA","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.20","first_seen":1790522230},
+{"mac":"18:40:A4:AE:FC:A5","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.21","first_seen":1790522227},
+{"mac":"18:40:A4:AE:FD:1A","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.22","first_seen":1790522227},
+{"mac":"18:40:A4:AE:FD:1D","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.23","first_seen":1790522228},
+{"mac":"18:40:A4:AE:FD:20","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.24","first_seen":1790522230},
+{"mac":"18:40:A4:AE:FD:29","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.25","first_seen":1790522230},
+{"mac":"18:40:A4:AE:FD:3E","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.26","first_seen":1790522230},
+{"mac":"18:40:A4:AE:FD:62","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.27","first_seen":1790522228},
+{"mac":"18:40:A4:AE:FD:65","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.28","first_seen":1790522230},
+{"mac":"18:40:A4:AF:00:C2","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.29","first_seen":1790522230},
+{"mac":"18:40:A4:AF:00:C5","model":"XD9500Q","client":"udhcp 1.19.4","original_requested_ip":"192.168.188.253","assigned_ip":"10.10.0.30","first_seen":1790522228}
+]}

@@ -1,0 +1,5 @@
+*.o
+*.ipk
+.DS_Store
+credentials.json
+state.json
