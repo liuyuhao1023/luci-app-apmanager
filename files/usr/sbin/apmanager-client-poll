@@ -6,6 +6,7 @@ local inventory = "/etc/apmanager/inventory.json"
 local credentials = "/etc/apmanager/credentials.json"
 local output = "/tmp/apmanager/clients.json"
 local state_file = "/tmp/apmanager/state.json"
+local dhcp_leases = "/tmp/dhcp.leases"
 local interval = 15
 
 local function read_json(path)
@@ -28,6 +29,30 @@ end
 
 local function xml_value(xml, name)
 	return xml and xml:match("<" .. name .. ">(.-)</" .. name .. ">") or nil
+end
+
+local function read_device_names()
+	local by_mac, by_ip = {}, {}
+	local fp = io.open(dhcp_leases, "r")
+	if not fp then return by_mac, by_ip end
+	for line in fp:lines() do
+		local _, mac, ip, hostname = line:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
+		if mac and hostname and hostname ~= "*" and hostname ~= "" then
+			by_mac[mac:upper()] = hostname
+			if ip then by_ip[ip] = hostname end
+		end
+	end
+	fp:close()
+	return by_mac, by_ip
+end
+
+local function attach_device_names(snapshot)
+	local by_mac, by_ip = read_device_names()
+	for _, ap in ipairs(snapshot.devices or {}) do
+		for _, client in ipairs(ap.clients or {}) do
+			client.hostname = by_mac[(client.mac or ""):upper()] or by_ip[client.ip or ""] or ""
+		end
+	end
 end
 
 local function poll_ap(ip, username, password)
@@ -82,6 +107,7 @@ while true do
 			end
 		end
 	end
+	attach_device_names(snapshot)
 	write_snapshot(snapshot)
 	nixio.nanosleep(interval)
 end
