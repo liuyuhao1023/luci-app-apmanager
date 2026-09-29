@@ -24,6 +24,8 @@
 
 ## 源码布局
 
+完整逆向过程、协议状态机、数据融合与验证方法见 [LAFALINK XD9500Q 私有 AC 协议逆向与 iStoreOS 实现详解](docs/REVERSE_ENGINEERING_ZH.md)。
+
 ```text
 src/apmanagerd.c                         后台守护进程
 openwrt/Makefile                         OpenWrt SDK 软件包定义
