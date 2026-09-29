@@ -32,25 +32,30 @@ local function xml_value(xml, name)
 end
 
 local function read_device_names()
-	local by_mac, by_ip = {}, {}
+	local by_mac, by_ip, ip_by_mac = {}, {}, {}
 	local fp = io.open(dhcp_leases, "r")
-	if not fp then return by_mac, by_ip end
+	if not fp then return by_mac, by_ip, ip_by_mac end
 	for line in fp:lines() do
 		local _, mac, ip, hostname = line:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
+		if mac and ip then
+			ip_by_mac[mac:upper()] = ip
+		end
 		if mac and hostname and hostname ~= "*" and hostname ~= "" then
 			by_mac[mac:upper()] = hostname
 			if ip then by_ip[ip] = hostname end
 		end
 	end
 	fp:close()
-	return by_mac, by_ip
+	return by_mac, by_ip, ip_by_mac
 end
 
 local function attach_device_names(snapshot)
-	local by_mac, by_ip = read_device_names()
+	local by_mac, by_ip, ip_by_mac = read_device_names()
 	for _, ap in ipairs(snapshot.devices or {}) do
 		for _, client in ipairs(ap.clients or {}) do
-			client.hostname = by_mac[(client.mac or ""):upper()] or by_ip[client.ip or ""] or ""
+			local mac = (client.mac or ""):upper()
+			if not client.ip or client.ip == "" then client.ip = ip_by_mac[mac] or "" end
+			client.hostname = by_mac[mac] or by_ip[client.ip or ""] or ""
 		end
 	end
 end
