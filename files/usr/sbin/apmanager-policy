@@ -27,9 +27,12 @@ end
 local function settings()
 	local isolate = capture("uci -q get apmanager.main.isolate_clients") ~= "0"
 	local private = capture("uci -q get apmanager.main.block_private") ~= "0"
-	local rate = tonumber(capture("uci -q get apmanager.main.client_rate_mbps")) or 0
+	local legacy_rate = tonumber(capture("uci -q get apmanager.main.client_rate_mbps")) or 0
+	local down_rate = tonumber(capture("uci -q get apmanager.main.client_download_rate_mbps")) or legacy_rate
+	local up_rate = tonumber(capture("uci -q get apmanager.main.client_upload_rate_mbps")) or legacy_rate
 	local balance = tonumber(capture("uci -q get apmanager.main.balance_max_clients")) or 0
-	return isolate, private, math.max(0, math.min(rate, 1000)), math.max(0, math.min(balance, 128))
+	return isolate, private, math.max(0, math.min(down_rate, 1000)),
+		math.max(0, math.min(up_rate, 1000)), math.max(0, math.min(balance, 128))
 end
 
 local function write_state(value)
@@ -38,7 +41,7 @@ local function write_state(value)
 end
 
 local function apply()
-	local isolate, private, rate, balance = settings()
+	local isolate, private, down_rate, up_rate, balance = settings()
 	local snapshot, clients, seen, ap_counts = read_json(clients_file), {}, {}, {}
 	for _, ap in ipairs(snapshot and snapshot.devices or {}) do
 		ap_counts[ap.mac or ""] = tonumber(ap.count) or #(ap.clients or {})
@@ -51,14 +54,18 @@ local function apply()
 	os.execute("nft delete table bridge apmanager_guard >/dev/null 2>&1")
 	os.execute("nft delete table inet apmanager_guard >/dev/null 2>&1")
 	local fp = assert(io.open(rules_file, "w"))
-	if #clients > 0 and (isolate or rate > 0) then
+	if #clients > 0 and (isolate or down_rate > 0 or up_rate > 0) then
 		fp:write("table bridge apmanager_guard {\n set clients { type ether_addr; elements = { ", table.concat(clients, ", "), " } }\n")
 		if isolate then fp:write(" chain forward { type filter hook forward priority -50; policy accept;\n  ether saddr @clients counter drop\n }\n") end
-		if rate > 0 then
-			local kbps = math.max(1, math.floor(rate * 125))
+		if up_rate > 0 then
+			local kbps = math.max(1, math.floor(up_rate * 125))
 			fp:write(" chain input { type filter hook input priority -60; policy accept;\n")
 			for _, mac in ipairs(clients) do fp:write("  ether saddr ", mac, " limit rate over ", kbps, " kbytes/second counter drop\n") end
-			fp:write(" }\n chain output { type filter hook output priority -60; policy accept;\n")
+			fp:write(" }\n")
+		end
+		if down_rate > 0 then
+			local kbps = math.max(1, math.floor(down_rate * 125))
+			fp:write(" chain output { type filter hook output priority -60; policy accept;\n")
 			for _, mac in ipairs(clients) do fp:write("  ether daddr ", mac, " limit rate over ", kbps, " kbytes/second counter drop\n") end
 			fp:write(" }\n")
 		end
@@ -73,7 +80,8 @@ local function apply()
 	local overloaded = {}
 	if balance > 0 then for mac, count in pairs(ap_counts) do if count >= balance then overloaded[#overloaded + 1] = {mac=mac,count=count} end end end
 	write_state({updated_at=os.time(),ok=ok,clients=#clients,isolate_clients=isolate,block_private=private,
-		client_rate_mbps=rate,balance_max_clients=balance,overloaded=overloaded})
+		client_rate_mbps=down_rate,client_download_rate_mbps=down_rate,
+		client_upload_rate_mbps=up_rate,balance_max_clients=balance,overloaded=overloaded})
 	return ok
 end
 
