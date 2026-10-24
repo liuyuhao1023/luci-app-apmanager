@@ -3,12 +3,12 @@
     "description": "查看和控制 AP 管理服务",
     "read": {
       "ubus": {
-        "apmanager": [ "status", "get_config" ]
+        "apmanager": [ "status", "get_policy", "get_config" ]
       }
     },
     "write": {
       "ubus": {
-        "apmanager": [ "set_mode", "apply_config" ]
+        "apmanager": [ "set_mode", "set_policy", "apply_config" ]
       },
       "uci": [ "apmanager" ]
     }

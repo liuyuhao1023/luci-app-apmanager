@@ -18,6 +18,15 @@ var callSetMode = rpc.declare({
 	expect: { '': {} }
 });
 
+var callGetPolicy = rpc.declare({
+	object: 'apmanager', method: 'get_policy', expect: { '': {} }
+});
+
+var callSetPolicy = rpc.declare({
+	object: 'apmanager', method: 'set_policy',
+	params: [ 'download_mbps', 'upload_mbps' ], expect: { '': {} }
+});
+
 var callGetConfig = rpc.declare({
 	object: 'apmanager', method: 'get_config', params: [ 'mac' ], expect: { '': {} }
 });
@@ -90,11 +99,13 @@ function statCard(icon, value, label, tone) {
 
 return view.extend({
 	load: function() {
-		return callStatus();
+		return Promise.all([ callStatus(), callGetPolicy() ]);
 	},
 
 	render: function(data) {
-		var body = E('div', {}, this.renderContent(data || {}));
+		var status = data[0] || {};
+		var policy = data[1] || {};
+		var body = E('div', {}, this.renderContent(status));
 		poll.add(L.bind(function() {
 			return callStatus().then(L.bind(function(next) {
 				dom.content(body, this.renderContent(next || {}));
@@ -113,7 +124,30 @@ return view.extend({
 			]),
 			E('div', { 'class': 'cbi-map-descr' },
 				_('LAFALINK 私有 AC：地址接管、SNMP 心跳、关联终端统计与逻辑拓扑。')),
+			this.renderPolicy(policy),
 			body
+		]);
+	},
+
+	renderPolicy: function(policy) {
+		var download = E('input', { 'class': 'cbi-input-text', 'type': 'number', 'min': 0, 'max': 1000, 'value': policy.download_mbps || 0 });
+		var upload = E('input', { 'class': 'cbi-input-text', 'type': 'number', 'min': 0, 'max': 1000, 'value': policy.upload_mbps || 0 });
+		return E('div', { 'class': 'cbi-section', 'style': 'margin-top:14px' }, [
+			E('div', { 'class': 'apm-section-head' }, [ E('h3', {}, _('客户端带宽策略')), E('span', { 'class': 'apm-muted' }, _('对每台无线终端分别生效；0 表示不限速')) ]),
+			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('下载上限（Mbps）')), E('div', { 'class': 'cbi-value-field' }, download) ]),
+			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('上传上限（Mbps）')), E('div', { 'class': 'cbi-value-field' }, upload) ]),
+			E('div', { 'class': 'right' }, E('button', {
+				'class': 'btn cbi-button-positive',
+				'click': ui.createHandlerFn(this, function() {
+					var down = Number(download.value), up = Number(upload.value);
+					if (!Number.isInteger(down) || !Number.isInteger(up) || down < 0 || up < 0 || down > 1000 || up > 1000)
+						return ui.addNotification(null, E('p', {}, _('请输入 0–1000 的整数')), 'error');
+					return callSetPolicy(String(down), String(up)).then(function(res) {
+						if (!res || !res.ok) throw new Error((res && res.error) || _('保存失败'));
+						ui.addNotification(null, E('p', {}, _('带宽策略已保存并立即生效')), 'info');
+					}).catch(function(err) { ui.addNotification(null, E('p', {}, err.message), 'error'); });
+				})
+			}, _('保存带宽策略')))
 		]);
 	},
 

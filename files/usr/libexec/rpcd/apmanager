@@ -4,7 +4,7 @@ STATE=/tmp/apmanager/state.json
 
 case "$1" in
 list)
-	printf '%s\n' '{"status":{},"set_mode":{"mode":"string"},"get_config":{"mac":"string"},"apply_config":{"mac":"string","ssid":"string","channel":"string","htmode":"string","txpower":"string","hidden":"string","isolate":"string","maxassoc":"string","key":"string"}}'
+	printf '%s\n' '{"status":{},"set_mode":{"mode":"string"},"get_policy":{},"set_policy":{"download_mbps":"string","upload_mbps":"string"},"get_config":{"mac":"string"},"apply_config":{"mac":"string","ssid":"string","channel":"string","htmode":"string","txpower":"string","hidden":"string","isolate":"string","maxassoc":"string","key":"string"}}'
 	;;
 call)
 	case "$2" in
@@ -26,6 +26,27 @@ call)
 		uci -q commit apmanager || exit 1
 		/etc/init.d/apmanager restart || exit 1
 		printf '{"ok":true,"mode":"%s"}\n' "$mode"
+		;;
+	get_policy)
+		down=$(uci -q get apmanager.main.client_download_rate_mbps || uci -q get apmanager.main.client_rate_mbps || echo 0)
+		up=$(uci -q get apmanager.main.client_upload_rate_mbps || uci -q get apmanager.main.client_rate_mbps || echo 0)
+		printf '{"ok":true,"download_mbps":%s,"upload_mbps":%s}\n' "$down" "$up"
+		;;
+	set_policy)
+		input=$(cat)
+		down=$(jsonfilter -s "$input" -e '@.download_mbps' 2>/dev/null || true)
+		up=$(jsonfilter -s "$input" -e '@.upload_mbps' 2>/dev/null || true)
+		case "$down" in ''|*[!0-9]*) printf '%s\n' '{"ok":false,"error":"download limit must be 0-1000 Mbps"}'; exit 0;; esac
+		case "$up" in ''|*[!0-9]*) printf '%s\n' '{"ok":false,"error":"upload limit must be 0-1000 Mbps"}'; exit 0;; esac
+		[ "$down" -le 1000 ] && [ "$up" -le 1000 ] || {
+			printf '%s\n' '{"ok":false,"error":"speed limit must be 0-1000 Mbps"}'; exit 0;
+		}
+		uci -q set "apmanager.main.client_download_rate_mbps=$down" || exit 1
+		uci -q set "apmanager.main.client_upload_rate_mbps=$up" || exit 1
+		uci -q set "apmanager.main.client_rate_mbps=$down" || exit 1
+		uci -q commit apmanager || exit 1
+		/etc/init.d/apmanager restart || exit 1
+		printf '{"ok":true,"download_mbps":%s,"upload_mbps":%s}\n' "$down" "$up"
 		;;
 	get_config)
 		input=$(cat)
