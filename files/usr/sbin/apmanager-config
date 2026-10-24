@@ -1,0 +1,222 @@
+#!/usr/bin/lua
+local jsonc = require "luci.jsonc"
+local nixio = require "nixio"
+
+local inventory_path = "/etc/apmanager/inventory.json"
+local credentials_path = "/etc/apmanager/credentials.json"
+local backup_root = "/etc/apmanager/backups"
+local base_path = "/cgi-bin/cgi.cgi?/app/route/"
+
+local function result(value)
+	io.write(jsonc.stringify(value), "\n")
+end
+
+local function read_file(path)
+	local fp = io.open(path, "r")
+	if not fp then return nil end
+	local value = fp:read("*a"); fp:close(); return value
+end
+
+local function read_json(path)
+	local raw = read_file(path)
+	return raw and jsonc.parse(raw) or nil
+end
+
+local function shell_quote(value)
+	return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+end
+
+local function xml_escape(value)
+	local escaped = tostring(value):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+		:gsub('"', "&quot;"):gsub("'", "&apos;")
+	return escaped
+end
+
+local function xml_unescape(value)
+	local unescaped = tostring(value or ""):gsub("&apos;", "'"):gsub("&quot;", '"')
+		:gsub("&gt;", ">"):gsub("&lt;", "<"):gsub("&amp;", "&")
+	return unescaped
+end
+
+local function tag_value(xml, tag)
+	return xml_unescape(xml and xml:match("<" .. tag .. ">(.-)</" .. tag .. ">") or "")
+end
+
+local function find_block(xml, block_tag, key_tag, key_value)
+	for block in tostring(xml or ""):gmatch("<" .. block_tag .. ">(.-)</" .. block_tag .. ">") do
+		if tag_value(block, key_tag) == key_value then return block end
+	end
+	return nil
+end
+
+local function replace_tag(block, tag, value)
+	local replacement = "<" .. tag .. ">" .. xml_escape(value) .. "</" .. tag .. ">"
+	local changed, count = block:gsub("<" .. tag .. ">.-</" .. tag .. ">", replacement, 1)
+	return count == 1 and changed or nil
+end
+
+local function replace_block(xml, block_tag, key_tag, key_value, changes)
+	local target = find_block(xml, block_tag, key_tag, key_value)
+	if not target then return nil, "missing " .. block_tag .. " " .. key_value end
+	local updated = target
+	for tag, value in pairs(changes) do
+		local next_block = replace_tag(updated, tag, value)
+		if not next_block then return nil, "missing field " .. tag end
+		updated = next_block
+	end
+	local needle = "<" .. block_tag .. ">" .. target .. "</" .. block_tag .. ">"
+	local replacement = "<" .. block_tag .. ">" .. updated .. "</" .. block_tag .. ">"
+	local out, count = xml:gsub(needle:gsub("([^%w])", "%%%1"), function() return replacement end, 1)
+	return count == 1 and out or nil, count == 1 and nil or "could not replace block"
+end
+
+local function find_ap(mac)
+	local inventory = read_json(inventory_path)
+	for _, ap in ipairs(inventory and inventory.devices or {}) do
+		if tostring(ap.mac or ""):upper() == mac then return ap end
+	end
+	return nil
+end
+
+local function login(ip)
+	local auth = read_json(credentials_path)
+	if not auth or type(auth.username) ~= "string" or type(auth.password) ~= "string" then
+		return nil, "missing AP credentials"
+	end
+	local body = "<LOGIN><USER_NAME>" .. xml_escape(auth.username) .. "</USER_NAME><PASSWD>" ..
+		xml_escape(auth.password) .. "</PASSWD></LOGIN>"
+	local cmd = "wget -q -T 5 -O - --header='Content-Type: text/xml' --post-data=" .. shell_quote(body) .. " " ..
+		shell_quote("http://" .. ip .. base_path .. "login") .. " 2>/dev/null"
+	local fp = io.popen(cmd, "r"); if not fp then return nil, "login failed" end
+	local response = fp:read("*a"); fp:close()
+	local token = tag_value(response, "MESSAGE")
+	if not token:match("^[%w]+$") then return nil, "AP authentication failed" end
+	return token
+end
+
+local function request(ip, token, route, body)
+	local cmd = "wget -q -T 8 -O - --header=" .. shell_quote("Cookie: stork=" .. token)
+	if body then
+		cmd = cmd .. " --header='Content-Type: text/xml' --post-data=" .. shell_quote(body)
+	end
+	cmd = cmd .. " " .. shell_quote("http://" .. ip .. base_path .. route) .. " 2>/dev/null"
+	local fp = io.popen(cmd, "r"); if not fp then return nil end
+	local response = fp:read("*a"); local ok = fp:close()
+	if not ok then return nil end
+	return response
+end
+
+local function load_wireless(ap)
+	local token, err = login(ap.assigned_ip)
+	if not token then return nil, nil, nil, err end
+	local config = request(ap.assigned_ip, token, "wireless/config")
+	local vap = request(ap.assigned_ip, token, "wireless/vap")
+	if not config or not config:find("<WIRELESS>", 1, true) then return nil, nil, nil, "config read failed" end
+	if not vap or not vap:find("<WIRELESS>", 1, true) then return nil, nil, nil, "VAP read failed" end
+	return token, config, vap
+end
+
+local function public_config(ap, config, vap)
+	local radio = find_block(config, "CONFIG", "BAND", "2G") or ""
+	local primary = find_block(vap, "VAP", "ID", "00") or ""
+	return {
+		ok = true, mac = ap.mac, ip = ap.assigned_ip, band = "2G", vap_id = "00",
+		ssid = tag_value(primary, "SSID"), channel = tag_value(radio, "CHANNEL"),
+		htmode = tag_value(radio, "HTMODE"), txpower = tonumber(tag_value(radio, "TXPOWER")) or 0,
+		hidden = tag_value(primary, "HIDDEN"), maxassoc = tonumber(tag_value(primary, "MAXASSOC")) or 0,
+		encryption = tag_value(primary, "ENCRYPTION"), has_key = tag_value(primary, "KEY") ~= "",
+		disabled = tag_value(primary, "DISABLE")
+	}
+end
+
+local function ensure_dir(path)
+	os.execute("mkdir -p " .. shell_quote(path) .. " >/dev/null 2>&1")
+end
+
+local function save_backup(mac, config, vap)
+	local id = os.date("!%Y%m%dT%H%M%SZ")
+	local dir = backup_root .. "/" .. mac:gsub(":", "") .. "/" .. id
+	ensure_dir(dir)
+	for name, value in pairs({["wireless-config.xml"] = config, ["wireless-vap.xml"] = vap}) do
+		local fp = assert(io.open(dir .. "/" .. name, "w")); fp:write(value); fp:close()
+	end
+	return id, dir
+end
+
+local function validate(input)
+	if type(input.ssid) ~= "string" or #input.ssid < 1 or #input.ssid > 32 then return nil, "SSID length must be 1-32 bytes" end
+	if input.ssid:find("[%z\1-\31]") then return nil, "SSID contains control characters" end
+	local channels = { auto=true, ["1"]=true, ["2"]=true, ["3"]=true, ["4"]=true, ["5"]=true,
+		["6"]=true, ["7"]=true, ["8"]=true, ["9"]=true, ["10"]=true, ["11"]=true, ["12"]=true, ["13"]=true }
+	if not channels[tostring(input.channel)] then return nil, "invalid 2.4 GHz channel" end
+	if input.htmode ~= "HT20" and input.htmode ~= "HT40" then return nil, "invalid channel width" end
+	local power = tonumber(input.txpower)
+	if not power or power < 1 or power > 30 then return nil, "TX power must be 1-30" end
+	local maxassoc = tonumber(input.maxassoc)
+	if not maxassoc or maxassoc < 0 or maxassoc > 128 then return nil, "max clients must be 0-128" end
+	if input.hidden ~= "0" and input.hidden ~= "1" then return nil, "invalid hidden flag" end
+	if input.key ~= nil and input.key ~= "" and (#input.key < 8 or #input.key > 63) then return nil, "password must be 8-63 bytes" end
+	return { ssid=input.ssid, channel=tostring(input.channel), htmode=input.htmode, txpower=tostring(power),
+		maxassoc=tostring(maxassoc), hidden=input.hidden, key=input.key or "" }
+end
+
+local function rollback(ap, token, config, vap)
+	request(ap.assigned_ip, token, "wireless/config", config)
+	request(ap.assigned_ip, token, "wireless/vap", vap)
+end
+
+local action = arg[1] or ""
+local input = jsonc.parse(io.read("*a") or "{}") or {}
+local mac = tostring(input.mac or ""):upper()
+if not mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") then result({ok=false,error="invalid MAC"}); os.exit(0) end
+local ap = find_ap(mac)
+if not ap or not tostring(ap.assigned_ip or ""):match("^10%.10%.%d+%.%d+$") then
+	result({ok=false,error="AP is not in the managed inventory"}); os.exit(0)
+end
+
+if action == "get" then
+	local _, config, vap, err = load_wireless(ap)
+	if not config then result({ok=false,error=err}); os.exit(0) end
+	result(public_config(ap, config, vap)); os.exit(0)
+elseif action ~= "apply" then
+	result({ok=false,error="unsupported action"}); os.exit(0)
+end
+
+local wanted, validation_error = validate(input)
+if not wanted then result({ok=false,error=validation_error}); os.exit(0) end
+local token, original_config, original_vap, load_error = load_wireless(ap)
+if not token then result({ok=false,error=load_error}); os.exit(0) end
+local current = public_config(ap, original_config, original_vap)
+local radio_changes = { CHANNEL=wanted.channel, HTMODE=wanted.htmode, TXPOWER=wanted.txpower }
+local vap_changes = { SSID=wanted.ssid, HIDDEN=wanted.hidden, MAXASSOC=wanted.maxassoc }
+if wanted.key ~= "" then vap_changes.KEY = wanted.key end
+local next_config, err = replace_block(original_config, "CONFIG", "BAND", "2G", radio_changes)
+if not next_config then result({ok=false,error=err}); os.exit(0) end
+next_config = next_config:gsub("<ACTIVE>.-</ACTIVE>", ""):gsub("</WIRELESS>", "<ACTIVE>1</ACTIVE></WIRELESS>")
+local next_vap; next_vap, err = replace_block(original_vap, "VAP", "ID", "00", vap_changes)
+if not next_vap then result({ok=false,error=err}); os.exit(0) end
+
+local backup_id = save_backup(mac, original_config, original_vap)
+if request(ap.assigned_ip, token, "wireless/config", next_config) == nil then
+	rollback(ap, token, original_config, original_vap)
+	result({ok=false,error="radio update failed; rollback attempted",backup=backup_id}); os.exit(0)
+end
+if request(ap.assigned_ip, token, "wireless/vap", next_vap) == nil then
+	rollback(ap, token, original_config, original_vap)
+	result({ok=false,error="VAP update failed; rollback attempted",backup=backup_id}); os.exit(0)
+end
+nixio.nanosleep(3)
+local _, verify_config, verify_vap = load_wireless(ap)
+if not verify_config then
+	result({ok=false,error="AP did not return for verification; backup retained",backup=backup_id}); os.exit(0)
+end
+local verified = public_config(ap, verify_config, verify_vap)
+local matches = verified.ssid == wanted.ssid and verified.channel == wanted.channel and
+	verified.htmode == wanted.htmode and tostring(verified.txpower) == wanted.txpower and
+	verified.hidden == wanted.hidden and tostring(verified.maxassoc) == wanted.maxassoc
+if not matches then
+	local new_token = login(ap.assigned_ip)
+	if new_token then rollback(ap, new_token, original_config, original_vap) end
+	result({ok=false,error="verification mismatch; rollback attempted",backup=backup_id,before=current,observed=verified}); os.exit(0)
+end
+result({ok=true,backup=backup_id,config=verified})

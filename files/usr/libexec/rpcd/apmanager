@@ -4,7 +4,7 @@ STATE=/tmp/apmanager/state.json
 
 case "$1" in
 list)
-	printf '%s\n' '{"status":{},"set_mode":{"mode":"string"}}'
+	printf '%s\n' '{"status":{},"set_mode":{"mode":"string"},"get_config":{"mac":"string"},"apply_config":{"mac":"string","ssid":"string","channel":"string","htmode":"string","txpower":"string","hidden":"string","maxassoc":"string","key":"string"}}'
 	;;
 call)
 	case "$2" in
@@ -26,6 +26,14 @@ call)
 		uci -q commit apmanager || exit 1
 		/etc/init.d/apmanager restart || exit 1
 		printf '{"ok":true,"mode":"%s"}\n' "$mode"
+		;;
+	get_config)
+		input=$(cat)
+		printf '%s' "$input" | /usr/sbin/apmanager-config get
+		;;
+	apply_config)
+		input=$(cat)
+		printf '%s' "$input" | /usr/sbin/apmanager-config apply
 		;;
 	*)
 		exit 1

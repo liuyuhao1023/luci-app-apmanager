@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-apmanager
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.2.0
 PKG_RELEASE:=1
 
 include $(INCLUDE_DIR)/package.mk
@@ -15,7 +15,7 @@ define Package/luci-app-apmanager
 endef
 
 define Package/luci-app-apmanager/description
-  Passive LAFALINK AP discovery daemon and LuCI status page.
+  LAFALINK AP controller with safe single-AP configuration, monitoring and LuCI management.
 endef
 
 define Build/Prepare
@@ -33,9 +33,8 @@ define Package/luci-app-apmanager/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/apmanagerd $(1)/usr/sbin/apmanagerd
 	$(CP) ./files/* $(1)/
 	$(INSTALL_BIN) ./files/usr/sbin/apmanagerd-lua $(1)/usr/sbin/apmanagerd-lua
-	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/apmanager
-	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/apmanager/overview.js \
-		$(1)/www/luci-static/resources/view/apmanager/overview.js
+	$(INSTALL_DIR) $(1)/www
+	$(CP) ./htdocs/* $(1)/www/
 endef
 
 $(eval $(call BuildPackage,luci-app-apmanager))
