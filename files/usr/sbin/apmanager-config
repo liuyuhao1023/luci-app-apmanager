@@ -123,6 +123,7 @@ local function public_config(ap, config, vap)
 		ok = true, mac = ap.mac, ip = ap.assigned_ip, band = "2G", vap_id = "00",
 		ssid = tag_value(primary, "SSID"), channel = tag_value(radio, "CHANNEL"),
 		htmode = tag_value(radio, "HTMODE"), txpower = tonumber(tag_value(radio, "TXPOWER")) or 0,
+		isolate = tag_value(radio, "ISOLATE"),
 		hidden = tag_value(primary, "HIDDEN"), maxassoc = tonumber(tag_value(primary, "MAXASSOC")) or 0,
 		encryption = tag_value(primary, "ENCRYPTION"), has_key = tag_value(primary, "KEY") ~= "",
 		disabled = tag_value(primary, "DISABLE")
@@ -155,9 +156,10 @@ local function validate(input)
 	local maxassoc = tonumber(input.maxassoc)
 	if not maxassoc or maxassoc < 0 or maxassoc > 128 then return nil, "max clients must be 0-128" end
 	if input.hidden ~= "0" and input.hidden ~= "1" then return nil, "invalid hidden flag" end
+	if input.isolate ~= "0" and input.isolate ~= "1" then return nil, "invalid isolation flag" end
 	if input.key ~= nil and input.key ~= "" and (#input.key < 8 or #input.key > 63) then return nil, "password must be 8-63 bytes" end
 	return { ssid=input.ssid, channel=tostring(input.channel), htmode=input.htmode, txpower=tostring(power),
-		maxassoc=tostring(maxassoc), hidden=input.hidden, key=input.key or "" }
+		maxassoc=tostring(maxassoc), hidden=input.hidden, isolate=input.isolate, key=input.key or "" }
 end
 
 local function rollback(ap, token, config, vap)
@@ -187,7 +189,7 @@ if not wanted then result({ok=false,error=validation_error}); os.exit(0) end
 local token, original_config, original_vap, load_error = load_wireless(ap)
 if not token then result({ok=false,error=load_error}); os.exit(0) end
 local current = public_config(ap, original_config, original_vap)
-local radio_changes = { CHANNEL=wanted.channel, HTMODE=wanted.htmode, TXPOWER=wanted.txpower }
+local radio_changes = { CHANNEL=wanted.channel, HTMODE=wanted.htmode, TXPOWER=wanted.txpower, ISOLATE=wanted.isolate }
 local vap_changes = { SSID=wanted.ssid, HIDDEN=wanted.hidden, MAXASSOC=wanted.maxassoc }
 if wanted.key ~= "" then vap_changes.KEY = wanted.key end
 local next_config, err = replace_block(original_config, "CONFIG", "BAND", "2G", radio_changes)
@@ -213,7 +215,7 @@ end
 local verified = public_config(ap, verify_config, verify_vap)
 local matches = verified.ssid == wanted.ssid and verified.channel == wanted.channel and
 	verified.htmode == wanted.htmode and tostring(verified.txpower) == wanted.txpower and
-	verified.hidden == wanted.hidden and tostring(verified.maxassoc) == wanted.maxassoc
+	verified.hidden == wanted.hidden and verified.isolate == wanted.isolate and tostring(verified.maxassoc) == wanted.maxassoc
 if not matches then
 	local new_token = login(ap.assigned_ip)
 	if new_token then rollback(ap, new_token, original_config, original_vap) end

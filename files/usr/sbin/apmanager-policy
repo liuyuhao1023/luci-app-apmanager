@@ -1,0 +1,80 @@
+#!/usr/bin/lua
+local nixio = require "nixio"
+local jsonc = require "luci.jsonc"
+
+local clients_file = "/tmp/apmanager/clients.json"
+local state_file = "/tmp/apmanager/policy.json"
+local rules_file = "/tmp/apmanager/policy.nft"
+local interval = 5
+
+local function capture(command)
+	local fp = io.popen(command .. " 2>/dev/null", "r")
+	if not fp then return "" end
+	local value = fp:read("*a"); fp:close()
+	local trimmed = value:gsub("%s+$", "")
+	return trimmed
+end
+
+local function read_json(path)
+	local fp = io.open(path, "r"); if not fp then return nil end
+	local value = jsonc.parse(fp:read("*a")); fp:close(); return value
+end
+
+local function valid_mac(mac)
+	return type(mac) == "string" and mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$")
+end
+
+local function settings()
+	local isolate = capture("uci -q get apmanager.main.isolate_clients") ~= "0"
+	local private = capture("uci -q get apmanager.main.block_private") ~= "0"
+	local rate = tonumber(capture("uci -q get apmanager.main.client_rate_mbps")) or 0
+	local balance = tonumber(capture("uci -q get apmanager.main.balance_max_clients")) or 0
+	return isolate, private, math.max(0, math.min(rate, 1000)), math.max(0, math.min(balance, 128))
+end
+
+local function write_state(value)
+	local tmp = state_file .. ".tmp." .. nixio.getpid()
+	local fp = assert(io.open(tmp, "w")); fp:write(jsonc.stringify(value), "\n"); fp:close(); assert(os.rename(tmp, state_file))
+end
+
+local function apply()
+	local isolate, private, rate, balance = settings()
+	local snapshot, clients, seen, ap_counts = read_json(clients_file), {}, {}, {}
+	for _, ap in ipairs(snapshot and snapshot.devices or {}) do
+		ap_counts[ap.mac or ""] = tonumber(ap.count) or #(ap.clients or {})
+		for _, client in ipairs(ap.clients or {}) do
+			local mac = client.mac and client.mac:lower() or ""
+			if valid_mac(mac) and not seen[mac] then seen[mac] = true; clients[#clients + 1] = mac end
+		end
+	end
+	table.sort(clients)
+	os.execute("nft delete table bridge apmanager_guard >/dev/null 2>&1")
+	os.execute("nft delete table inet apmanager_guard >/dev/null 2>&1")
+	local fp = assert(io.open(rules_file, "w"))
+	if #clients > 0 and (isolate or rate > 0) then
+		fp:write("table bridge apmanager_guard {\n set clients { type ether_addr; elements = { ", table.concat(clients, ", "), " } }\n")
+		if isolate then fp:write(" chain forward { type filter hook forward priority -50; policy accept;\n  ether saddr @clients counter drop\n }\n") end
+		if rate > 0 then
+			local kbps = math.max(1, math.floor(rate * 125))
+			fp:write(" chain input { type filter hook input priority -60; policy accept;\n")
+			for _, mac in ipairs(clients) do fp:write("  ether saddr ", mac, " limit rate over ", kbps, " kbytes/second counter drop\n") end
+			fp:write(" }\n chain output { type filter hook output priority -60; policy accept;\n")
+			for _, mac in ipairs(clients) do fp:write("  ether daddr ", mac, " limit rate over ", kbps, " kbytes/second counter drop\n") end
+			fp:write(" }\n")
+		end
+		fp:write("}\n")
+	end
+	if #clients > 0 and private then
+		fp:write("table inet apmanager_guard {\n set clients { type ether_addr; elements = { ", table.concat(clients, ", "), " } }\n")
+		fp:write(" chain forward { type filter hook forward priority -50; policy accept;\n  ether saddr @clients ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop\n }\n}\n")
+	end
+	fp:close()
+	local ok = os.execute("nft -f " .. rules_file .. " >/dev/null 2>&1") == 0
+	local overloaded = {}
+	if balance > 0 then for mac, count in pairs(ap_counts) do if count >= balance then overloaded[#overloaded + 1] = {mac=mac,count=count} end end end
+	write_state({updated_at=os.time(),ok=ok,clients=#clients,isolate_clients=isolate,block_private=private,
+		client_rate_mbps=rate,balance_max_clients=balance,overloaded=overloaded})
+	return ok
+end
+
+while true do apply(); nixio.nanosleep(interval) end
